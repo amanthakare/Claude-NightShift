@@ -1,3 +1,4 @@
+
 name: Build Claude NightShift APK
 
 on:
@@ -11,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Java 17
@@ -21,15 +22,13 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses
-
-      - name: Install Android SDK packages
+      - name: Install required Android SDK packages
         run: |
           sdkmanager --install \
-            "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
@@ -43,15 +42,17 @@ jobs:
           mkdir -p android-project
           unzip -o Claude_NightShift_Android_Studio_Project.zip -d android-project
 
-      - name: Verify project files
+      - name: Verify Android project
         run: |
-          ls -la android-project
+          echo "Checking Android project files..."
           test -f android-project/settings.gradle.kts
           test -f android-project/app/build.gradle.kts
+          echo "Project files verified successfully."
 
       - name: Build debug APK
         working-directory: android-project
-        run: gradle --no-daemon assembleDebug
+        run: |
+          gradle --no-daemon assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -60,4 +61,3 @@ jobs:
           path: android-project/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
-          
