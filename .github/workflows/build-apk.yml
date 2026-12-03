@@ -40,7 +40,7 @@ jobs:
       - name: Extract Android project
         run: |
           mkdir -p android-project
-          unzip -o Claude_NightShift_Android_Studio_Project.zip -d android-project
+          unzip -o Claude_NightShift_Phone_Only_Build _Kit.zip -d android-project
 
       - name: Verify Android project
         run: |
