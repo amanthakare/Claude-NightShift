@@ -50,7 +50,9 @@ class MainActivity : Activity() {
         minute = savedInstanceState?.getInt("minute") ?: prefs.getInt("minute", 20)
 
         val page = column().apply { setPadding(dp(20), dp(24), dp(20), dp(32)) }
-        page.addView(text("☾  NightShift", 28f, TEXT, true))
+        page.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
+            LinearLayout.LayoutParams(dp(64), dp(64)))
+        page.addView(text("NightShift", 28f, TEXT, true), spaced(12))
         page.addView(text("Send a prompt to Claude while you rest", 14f, MUTED), spaced(4))
 
         val status = card(page)

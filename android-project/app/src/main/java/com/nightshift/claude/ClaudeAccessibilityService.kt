@@ -1,11 +1,13 @@
 package com.nightshift.claude
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
@@ -26,6 +28,8 @@ class ClaudeAccessibilityService : AccessibilityService() {
     private var startedAt = 0L
     private var stageAt = 0L
     private var ticking = false
+    private var problem = ""
+    private var retried = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
@@ -67,7 +71,7 @@ class ClaudeAccessibilityService : AccessibilityService() {
         } else if (now - startedAt > TIMEOUT_MS) {
             fail(
                 if (stage == Stage.CONFIRM) "Send was tapped but could not be confirmed. Check the chat."
-                else "Could not send the prompt. Check the chat."
+                else "Could not send the prompt. $problem"
             )
             return
         } else if (now - stageAt >= SETTLE_MS) {
@@ -81,8 +85,10 @@ class ClaudeAccessibilityService : AccessibilityService() {
     }
 
     private fun advance(prompt: String, autoSend: Boolean) {
+        problem = "The claude.ai page was not visible in Chrome."
         val root = rootInActiveWindow ?: return
         if (root.packageName?.toString() != "com.android.chrome" || !isOnClaude(root)) return
+        problem = "The message box was not found."
         val box = findMessageBox(root) ?: return
         val hasPrompt = squash(textOf(box)).contains(squash(prompt))
 
@@ -98,12 +104,28 @@ class ClaudeAccessibilityService : AccessibilityService() {
             }
             Stage.SEND -> {
                 // Only send while the box holds the scheduled prompt.
-                if (!hasPrompt) return
-                val send = findSendButton(root, box) ?: return
-                // Tap once only, so a slow page can never receive the prompt twice.
-                if (send.performAction(AccessibilityNodeInfo.ACTION_CLICK)) moveTo(Stage.CONFIRM)
+                if (!hasPrompt) {
+                    problem = "The typed prompt could not be read back from the message box."
+                    return
+                }
+                val send = findSendButton(root, box)
+                if (send == null) {
+                    problem = "No Send button found. Buttons seen: " + buttonNames(root, box)
+                    return
+                }
+                problem = "The Send button did not respond."
+                retried = false
+                if (click(send) || tap(send)) moveTo(Stage.CONFIRM)
             }
-            Stage.CONFIRM -> if (!hasPrompt) finish("Prompt sent", "Your scheduled prompt was sent to Claude.")
+            Stage.CONFIRM -> if (!hasPrompt) {
+                finish("Prompt sent", "Your scheduled prompt was sent to Claude.")
+            } else if (!retried && SystemClock.elapsedRealtime() - stageAt >= RETRY_MS) {
+                // The prompt is still in the box, so try one real tap on the same button.
+                findSendButton(root, box)?.let {
+                    retried = true
+                    tap(it)
+                }
+            }
             Stage.LAUNCH -> {}
         }
     }
@@ -137,14 +159,49 @@ class ClaudeAccessibilityService : AccessibilityService() {
     private fun findMessageBox(root: AccessibilityNodeInfo) =
         pageNodes(root).filter { it.isEditable && it.isEnabled }.maxByOrNull { bounds(it).bottom }
 
+    private fun label(node: AccessibilityNodeInfo) =
+        (node.contentDescription?.takeIf { it.isNotBlank() } ?: node.text)?.toString()?.trim() ?: ""
+
     /** An enabled, clearly labelled Send button at or below the top of the message box. */
     private fun findSendButton(root: AccessibilityNodeInfo, box: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val top = bounds(box).top
+        val names = setOf("send", "send message", "send prompt", "submit")
         return pageNodes(root).filter { node ->
-            val label = (node.contentDescription ?: node.text)?.toString()?.trim()?.lowercase()
-            node.isEnabled && node.isClickable && (label == "send message" || label == "send") &&
+            node.isEnabled && !node.isEditable && label(node).lowercase() in names &&
                 bounds(node).bottom >= top
         }.minByOrNull { bounds(it).top - top }
+    }
+
+    /** Names of the buttons around the message box, shown when Send cannot be found. */
+    private fun buttonNames(root: AccessibilityNodeInfo, box: AccessibilityNodeInfo): String {
+        val top = bounds(box).top
+        return pageNodes(root)
+            .filter { it.isClickable && !it.isEditable && bounds(it).bottom >= top }
+            .joinToString(", ") { node ->
+                label(node).ifEmpty { "(unnamed)" }.take(30) + if (node.isEnabled) "" else " [disabled]"
+            }.ifEmpty { "none" }.take(300)
+    }
+
+    /** Clicks the node, or the closest parent that accepts clicks. */
+    private fun click(node: AccessibilityNodeInfo): Boolean {
+        var target: AccessibilityNodeInfo? = node
+        repeat(3) {
+            val current = target ?: return false
+            if (current.isClickable) return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            target = current.parent
+        }
+        return false
+    }
+
+    /** Touches the middle of the button, like a finger would. */
+    private fun tap(node: AccessibilityNodeInfo): Boolean {
+        val area = bounds(node)
+        if (area.isEmpty) return false
+        val path = Path().apply { moveTo(area.exactCenterX(), area.exactCenterY()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+            .build()
+        return dispatchGesture(gesture, null, null)
     }
 
     private fun textOf(node: AccessibilityNodeInfo): String {
@@ -197,6 +254,7 @@ class ClaudeAccessibilityService : AccessibilityService() {
 
     private companion object {
         const val SETTLE_MS = 2000L
+        const val RETRY_MS = 8000L
         const val TIMEOUT_MS = 90_000L
     }
 }
