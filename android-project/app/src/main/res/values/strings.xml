@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_description">Allows Claude NightShift to detect when the phone is unlocked and interact with the Claude page in Chrome for the scheduled task.</string>
+</resources>
