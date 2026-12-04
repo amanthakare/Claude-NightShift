@@ -6,6 +6,8 @@ import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
@@ -30,6 +32,8 @@ class ClaudeAccessibilityService : AccessibilityService() {
     private var ticking = false
     private var problem = ""
     private var retried = false
+    private var setDirectly = false
+    private var tapped = ""
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
@@ -70,7 +74,7 @@ class ClaudeAccessibilityService : AccessibilityService() {
             moveTo(Stage.TYPE)
         } else if (now - startedAt > TIMEOUT_MS) {
             fail(
-                if (stage == Stage.CONFIRM) "Send was tapped but could not be confirmed. Check the chat."
+                if (stage == Stage.CONFIRM) "Send was tapped but could not be confirmed. $tapped"
                 else "Could not send the prompt. $problem"
             )
             return
@@ -94,10 +98,8 @@ class ClaudeAccessibilityService : AccessibilityService() {
 
         when (stage) {
             Stage.TYPE -> {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, prompt)
-                }
-                if (box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                setDirectly = false
+                if (paste(box, prompt) || setText(box, prompt)) {
                     if (autoSend) moveTo(Stage.SEND)
                     else finish("Prompt entered", "Review it in Claude and tap Send.")
                 }
@@ -106,6 +108,11 @@ class ClaudeAccessibilityService : AccessibilityService() {
                 // Only send while the box holds the scheduled prompt.
                 if (!hasPrompt) {
                     problem = "The typed prompt could not be read back from the message box."
+                    // Pasting did nothing, so set the text directly instead.
+                    if (!setDirectly) {
+                        setDirectly = true
+                        if (setText(box, prompt)) moveTo(Stage.SEND)
+                    }
                     return
                 }
                 val send = findSendButton(root, box)
@@ -115,19 +122,42 @@ class ClaudeAccessibilityService : AccessibilityService() {
                 }
                 problem = "The Send button did not respond."
                 retried = false
-                if (click(send) || tap(send)) moveTo(Stage.CONFIRM)
+                val area = bounds(send)
+                tapped = "Button \"${label(send)}\" at ${area.centerX()},${area.centerY()}."
+                if (tap(send) || click(send)) moveTo(Stage.CONFIRM)
             }
             Stage.CONFIRM -> if (!hasPrompt) {
                 finish("Prompt sent", "Your scheduled prompt was sent to Claude.")
             } else if (!retried && SystemClock.elapsedRealtime() - stageAt >= RETRY_MS) {
-                // The prompt is still in the box, so try one real tap on the same button.
+                // The prompt is still in the box, so try one click action on the same button.
                 findSendButton(root, box)?.let {
                     retried = true
-                    tap(it)
+                    click(it)
                 }
             }
             Stage.LAUNCH -> {}
         }
+    }
+
+    /** Replaces the box contents by pasting, which web editors treat like user input. */
+    private fun paste(box: AccessibilityNodeInfo, prompt: String): Boolean {
+        box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        box.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("NightShift prompt", prompt))
+        val everything = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, box.text?.length ?: 0)
+        }
+        box.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, everything)
+        return box.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
+
+    private fun setText(box: AccessibilityNodeInfo, prompt: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, prompt)
+        }
+        return box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     /** True only when Chrome's address bar shows a claude.ai page. */
