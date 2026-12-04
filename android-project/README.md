@@ -9,7 +9,7 @@ A minimal Kotlin Android Studio project for a one-time scheduled Claude prompt.
 - If the phone is locked, it waits; the app does not unlock the phone or bypass the lock screen.
 - An enabled Accessibility Service can observe unlock and *attempt* to open the configured URL in Chrome.
 - Android background-activity launch restrictions, Chrome behavior, Claude's web UI, and accessibility-tree changes can prevent this from working unattended.
-- This starter intentionally enters text only when it finds an editable node. It does **not** auto-click Send, because reliably identifying Claude's Send button requires device testing and can otherwise submit to the wrong control.
+- With **Send automatically** on, it types into the message box on claude.ai, taps the button labelled Send once, and reports the result in a notification. It gives up after 90 seconds.
 - Shared `claude.ai/share/...` URLs are generally read-only. Use an authenticated original conversation URL such as `https://claude.ai/chat/...`.
 - You must already be signed in to Claude in Chrome.
 - This does not circumvent Claude usage limits or provide extra quota. It only schedules a user-authorized prompt submission.

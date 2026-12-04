@@ -1,8 +1,17 @@
 package com.nightshift.claude
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.Rect
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
@@ -11,50 +20,91 @@ import android.view.accessibility.AccessibilityNodeInfo
  * It does not unlock the device or bypass authentication.
  */
 class ClaudeAccessibilityService : AccessibilityService() {
-    private var launchedForPendingTask = false
+    private enum class Stage { LAUNCH, TYPE, SEND, CONFIRM }
+
+    private var stage = Stage.LAUNCH
+    private var startedAt = 0L
+    private var stageAt = 0L
+    private var ticking = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            ticking = false
+            step()
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!ticking) step()
+    }
+
+    private fun step() {
         val p = getSharedPreferences("nightshift", MODE_PRIVATE)
         if (!p.getBoolean("pending", false)) {
-            launchedForPendingTask = false
+            reset()
+            return
+        }
+        // Wait for the keyguard to be dismissed. Do not attempt to bypass it.
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+            if (stage != Stage.LAUNCH) fail("The phone was locked before the task finished.")
             return
         }
 
-        // Wait for the keyguard to be dismissed. Do not attempt to bypass it.
-        val km = getSystemService(android.app.KeyguardManager::class.java)
-        if (km.isKeyguardLocked) return
-
-        // Launch Chrome only once after unlock. Android may still block background launches;
-        // in that case the notification/main app must be used to continue.
-        if (!launchedForPendingTask) {
-            launchedForPendingTask = true
-            val url = p.getString("url", "") ?: return
-            val launch = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+        val now = SystemClock.elapsedRealtime()
+        if (stage == Stage.LAUNCH) {
+            val launch = Intent(Intent.ACTION_VIEW, Uri.parse(p.getString("url", "") ?: "")).apply {
                 setPackage("com.android.chrome")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            try { startActivity(launch) } catch (_: Exception) { launchedForPendingTask = false }
+            try {
+                startActivity(launch)
+            } catch (_: Exception) {
+                fail("Chrome could not be opened.")
+                return
+            }
+            startedAt = now
+            moveTo(Stage.TYPE)
+        } else if (now - startedAt > TIMEOUT_MS) {
+            fail(
+                if (stage == Stage.CONFIRM) "Send was tapped but could not be confirmed. Check the chat."
+                else "Could not send the prompt. Check the chat."
+            )
             return
+        } else if (now - stageAt >= SETTLE_MS) {
+            advance(p.getString("prompt", "resume") ?: "resume", p.getBoolean("autoSend", true))
         }
 
-        // Do not submit blindly. Wait for Chrome's page to expose an editable field.
-        if (event?.packageName?.toString() != "com.android.chrome") return
+        if (p.getBoolean("pending", false)) {
+            ticking = true
+            handler.postDelayed(tick, 1000)
+        }
+    }
+
+    private fun advance(prompt: String, autoSend: Boolean) {
         val root = rootInActiveWindow ?: return
         if (root.packageName?.toString() != "com.android.chrome" || !isOnClaude(root)) return
-        val edit = findMessageBox(root) ?: return
-        val prompt = p.getString("prompt", "resume") ?: "resume"
-        val args = android.os.Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, prompt)
-        }
-        if (edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            // Intentionally do not auto-click an ambiguous send control in this starter build.
-            p.edit().putBoolean("pending", false).putBoolean("scheduled", false).apply()
-            val n = android.app.Notification.Builder(this, "nightshift")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("Prompt entered in Claude")
-                .setContentText("Please review and tap Send if it has not been submitted.")
-                .build()
-            getSystemService(android.app.NotificationManager::class.java).notify(203, n)
+        val box = findMessageBox(root) ?: return
+        val hasPrompt = squash(textOf(box)).contains(squash(prompt))
+
+        when (stage) {
+            Stage.TYPE -> {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, prompt)
+                }
+                if (box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    if (autoSend) moveTo(Stage.SEND)
+                    else finish("Prompt entered", "Review it in Claude and tap Send.")
+                }
+            }
+            Stage.SEND -> {
+                // Only send while the box holds the scheduled prompt.
+                if (!hasPrompt) return
+                val send = findSendButton(root, box) ?: return
+                // Tap once only, so a slow page can never receive the prompt twice.
+                if (send.performAction(AccessibilityNodeInfo.ACTION_CLICK)) moveTo(Stage.CONFIRM)
+            }
+            Stage.CONFIRM -> if (!hasPrompt) finish("Prompt sent", "Your scheduled prompt was sent to Claude.")
+            Stage.LAUNCH -> {}
         }
     }
 
@@ -67,21 +117,86 @@ class ClaudeAccessibilityService : AccessibilityService() {
         return address == "claude.ai" || address.startsWith("claude.ai/")
     }
 
-    /**
-     * Only fields inside the web page count, so Chrome's address bar and find bar are
-     * never used. If the page has several, the lowest one on screen is the message box.
-     */
-    private fun findMessageBox(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    /** Visible nodes inside the web page, so Chrome's own controls are never used. */
+    private fun pageNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
         val found = mutableListOf<AccessibilityNodeInfo>()
         fun walk(node: AccessibilityNodeInfo, inPage: Boolean) {
             val page = inPage || node.className?.toString() == "android.webkit.WebView"
-            if (page && node.isEditable && node.isEnabled && node.isVisibleToUser) found.add(node)
+            if (page && node.isVisibleToUser) found.add(node)
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { walk(it, page) }
             }
         }
         walk(root, false)
-        return found.maxByOrNull { Rect().also { r -> it.getBoundsInScreen(r) }.bottom }
+        return found
     }
+
+    private fun bounds(node: AccessibilityNodeInfo) = Rect().also { node.getBoundsInScreen(it) }
+
+    /** The lowest editable field on the page is the message box. */
+    private fun findMessageBox(root: AccessibilityNodeInfo) =
+        pageNodes(root).filter { it.isEditable && it.isEnabled }.maxByOrNull { bounds(it).bottom }
+
+    /** An enabled, clearly labelled Send button at or below the top of the message box. */
+    private fun findSendButton(root: AccessibilityNodeInfo, box: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val top = bounds(box).top
+        return pageNodes(root).filter { node ->
+            val label = (node.contentDescription ?: node.text)?.toString()?.trim()?.lowercase()
+            node.isEnabled && node.isClickable && (label == "send message" || label == "send") &&
+                bounds(node).bottom >= top
+        }.minByOrNull { bounds(it).top - top }
+    }
+
+    private fun textOf(node: AccessibilityNodeInfo): String {
+        val own = node.text?.toString() ?: ""
+        val children = (0 until node.childCount).joinToString("") { i ->
+            node.getChild(i)?.let { textOf(it) } ?: ""
+        }
+        return own + "\n" + children
+    }
+
+    private fun squash(s: String) = s.filterNot { it.isWhitespace() }
+
+    private fun moveTo(next: Stage) {
+        stage = next
+        stageAt = SystemClock.elapsedRealtime()
+    }
+
+    private fun reset() {
+        stage = Stage.LAUNCH
+        ticking = false
+        handler.removeCallbacks(tick)
+    }
+
+    private fun fail(reason: String) = finish("NightShift needs your attention", reason)
+
+    private fun finish(title: String, message: String) {
+        getSharedPreferences("nightshift", MODE_PRIVATE).edit()
+            .putBoolean("pending", false).putBoolean("scheduled", false)
+            .putString("result", "$title. $message").apply()
+        reset()
+        val open = PendingIntent.getActivity(
+            this, 203, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = Notification.Builder(this, "nightshift")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title).setContentText(message)
+            .setStyle(Notification.BigTextStyle().bigText(message))
+            .setContentIntent(open).setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(203, n)
+    }
+
     override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        handler.removeCallbacks(tick)
+        super.onDestroy()
+    }
+
+    private companion object {
+        const val SETTLE_MS = 2000L
+        const val TIMEOUT_MS = 90_000L
+    }
 }
